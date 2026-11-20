@@ -38,6 +38,21 @@ zig build -Doptimize=ReleaseFast
 ./zig-out/bin/kyanite fuzz 100000
 ```
 
+## 0.2.0 변경 사항
+
+- **커버리지 기반 퍼징**: 64 KiB 엣지 카운터 맵과 AFL 히트 카운트 버킷으로 새 엣지와 새 버킷을 찾은 입력을 코퍼스에 추가합니다.
+- **코퍼스 스케줄러**: 엣지별 최소 입력을 우선시하고, 모든 엣지를 덮는 favoured 집합을 우선 변이합니다.
+- **havoc 변이기**: 비트/바이트 플립, 8/16/32비트 산술, interesting 값, 블록 삭제/복제/삽입/덮어쓰기, 스플라이스, 사전 토큰 등 17가지 결정론적 연산자를 제공합니다 (`--dict`, `--auto-dict`).
+- **크래시 중복 제거와 최소화**: 종류와 크래시 지점으로 중복을 제거하고, `--minimize`는 ddmin, 블록 제거, 바이트 정규화로 1-최소 재현 입력을 만듭니다.
+- **감사 롤백**: `writeTracked`는 범위를 벗어나거나 오버플로하는 쓰기를 거부하고, `--audit`은 추적되지 않은 쓰기로 바뀐 페이지까지 복원합니다.
+- **디스크 저장**: `--corpus DIR`, `--crashes DIR`로 코퍼스와 재현 입력을 저장하고 불러옵니다.
+- **CLI**: `run`, `bench`, `replay`, `minimize`, `targets`, `--version` 명령과 `--json` 출력을 추가했습니다. 기존 `fuzz` 명령은 그대로입니다.
+
+```bash
+./zig-out/bin/kyanite run --target tlv --iters 200000 --auto-dict --corpus corpus --crashes crashes --minimize
+./zig-out/bin/kyanite bench --iters 200000 --json
+```
+
 ## 라이선스
 
 MIT License. Copyright (c) 2026 Jeong Hoon Kim.
