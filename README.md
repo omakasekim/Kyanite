@@ -73,6 +73,7 @@ Built-in targets (`kyanite targets`):
 | `magic` | byte-by-byte comparison with `KYAN1TE!`, crash on a full match |
 | `tlv` | type-length-value interpreter: record overflow (site 3), division by zero (site 4), unbounded loop reported as a hang (site 5) |
 | `scribble` | writes into the sandbox without dirty tracking, to exercise `--audit` |
+| `auth_state` | toy login handshake with three planted bugs: access without proof (site 101), a name cut at 63 bytes (site 102), a replaced name (site 103). A demo, not a real login service |
 
 ### Commands
 

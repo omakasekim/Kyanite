@@ -7,7 +7,7 @@ pub const minimize = @import("minimize.zig");
 pub const corpus_dir = @import("corpus_dir.zig");
 pub const fuzzer = @import("fuzzer.zig");
 
-pub const version = "0.2.0";
+pub const version = "0.3.0";
 
 const Io = std.Io;
 const Writer = Io.Writer;

@@ -91,6 +91,13 @@ pub const builtin = [_]Target{
         .min_pages = 1,
         .tokens = &.{},
     },
+    .{
+        .name = "auth_state",
+        .description = "toy login handshake with planted bugs: empty auth plus a long name is let in, names are cut at 63 bytes, a second name replaces the first",
+        .run = authStateTarget,
+        .min_pages = 2,
+        .tokens = &.{ "\x01\x05alice", "\x02\x00", "\x03\x04OKAY", "\x04\x00" },
+    },
 };
 
 pub fn find(name: []const u8) ?*const Target {
@@ -238,6 +245,109 @@ fn scribbleTarget(ctx: *ExecContext, input: []const u8) FuzzResult {
     return .ok;
 }
 
+pub const AUTH_STATE = struct {
+    pub const OP_USER: u8 = 0x01;
+    pub const OP_EMPTY_AUTH: u8 = 0x02;
+    pub const OP_PROOF: u8 = 0x03;
+    pub const OP_COMMIT: u8 = 0x04;
+    pub const MAX_USER_LEN: usize = 63;
+
+    pub const SITE_ALLOW_WITHOUT_PROOF: u32 = 101;
+    pub const SITE_TRUNCATED_PRINCIPAL: u32 = 102;
+    pub const SITE_DUPLICATE_PRINCIPAL: u32 = 103;
+};
+
+/// A toy login handshake with three planted bugs, for exercising the fuzzer on
+/// stateful input. It is not a real daemon and compares no implementations.
+/// Input is framed as `[op u8][len u8][body; len]`; the session state lives in
+/// the sandbox. Reaching ALLOW while breaking one of these rules is a crash:
+///   1. Explicit proof_verified == true (never granted on empty/key-only auth).
+///   2. Principal length <= 63 bytes (no silent truncation before session bind).
+///   3. No duplicate/overwritten principal claim within a single handshake.
+fn authStateTarget(ctx: *ExecContext, input: []const u8) FuzzResult {
+    ctx.edge(0x4000);
+    var pos: usize = 0;
+    var has_user = false;
+    var user_len: usize = 0;
+    var saw_empty_auth = false;
+    var proof_verified = false;
+    var duplicate_user = false;
+    var oversized_user = false;
+
+    while (pos + 2 <= input.len) {
+        if (!ctx.step()) return ctx.hang(0x4001);
+        const op = input[pos];
+        const len: usize = input[pos + 1];
+        if (pos + 2 + len > input.len) {
+            ctx.edge(0x4002);
+            break;
+        }
+        const body = input[pos + 2 .. pos + 2 + len];
+        pos += 2 + len;
+
+        switch (op) {
+            AUTH_STATE.OP_USER => {
+                ctx.edge(0x4010);
+                if (has_user) {
+                    ctx.edge(0x4011);
+                    duplicate_user = true;
+                }
+                if (body.len > AUTH_STATE.MAX_USER_LEN) {
+                    ctx.edge(0x4012);
+                    oversized_user = true;
+                }
+                if (body.len > 0) {
+                    has_user = true;
+                    user_len = body.len;
+                    const stored = @min(body.len, AUTH_STATE.MAX_USER_LEN);
+                    ctx.write(0, body[0..stored]) catch return .ok;
+                }
+            },
+            AUTH_STATE.OP_EMPTY_AUTH => {
+                ctx.edge(0x4020);
+                saw_empty_auth = true;
+            },
+            AUTH_STATE.OP_PROOF => {
+                ctx.edge(0x4030);
+                if (body.len >= 4 and std.mem.eql(u8, body[0..4], "OKAY")) {
+                    ctx.edge(0x4031);
+                    proof_verified = true;
+                }
+            },
+            AUTH_STATE.OP_COMMIT => {
+                ctx.edge(0x4040);
+                // Planted bug: empty auth with an oversized name falls through to ALLOW.
+                const impl_allow = proof_verified or (saw_empty_auth and user_len > AUTH_STATE.MAX_USER_LEN);
+                if (!impl_allow) {
+                    ctx.edge(0x4041);
+                    return .ok;
+                }
+                ctx.edge(0x4042);
+                const state_byte = [_]u8{1};
+                ctx.write(PAGE_SIZE, &state_byte) catch return .ok;
+
+                if (!proof_verified) {
+                    ctx.edge(0x4043);
+                    return ctx.crash(AUTH_STATE.SITE_ALLOW_WITHOUT_PROOF);
+                }
+                if (oversized_user) {
+                    ctx.edge(0x4044);
+                    return ctx.crash(AUTH_STATE.SITE_TRUNCATED_PRINCIPAL);
+                }
+                if (duplicate_user) {
+                    ctx.edge(0x4045);
+                    return ctx.crash(AUTH_STATE.SITE_DUPLICATE_PRINCIPAL);
+                }
+                return .ok;
+            },
+            else => {
+                ctx.edge(0x4050);
+            },
+        }
+    }
+    return .ok;
+}
+
 fn runOnce(t: *const Target, input: []const u8) !struct { FuzzResult, u32 } {
     const gpa = std.testing.allocator;
     var engine = try snapshot.SnapshotEngine.init(gpa, 4);
@@ -305,4 +415,47 @@ test "tlv target rejects hostile lengths and offsets" {
         prng.random().bytes(buf[0..n]);
         _ = try runOnce(t, buf[0..n]);
     }
+}
+
+test "auth_state target crashes on each planted bug and on nothing else" {
+    const t = find("auth_state").?;
+
+    // Valid handshake with explicit proof and <= 63-byte principal succeeds.
+    const valid = "\x01\x05alice\x03\x04OKAY\x04\x00";
+    try std.testing.expectEqual(FuzzResult.ok, (try runOnce(t, valid))[0]);
+
+    // Empty-auth with short user does not fall through.
+    const short_empty = "\x01\x05alice\x02\x00\x04\x00";
+    try std.testing.expectEqual(FuzzResult.ok, (try runOnce(t, short_empty))[0]);
+
+    // Empty-auth + oversized principal (>63 bytes) silently grants session -> caught.
+    var fallthrough: [2 + 64 + 4]u8 = undefined;
+    fallthrough[0] = AUTH_STATE.OP_USER;
+    fallthrough[1] = 64;
+    @memset(fallthrough[2..66], 'a');
+    fallthrough[66] = AUTH_STATE.OP_EMPTY_AUTH;
+    fallthrough[67] = 0;
+    fallthrough[68] = AUTH_STATE.OP_COMMIT;
+    fallthrough[69] = 0;
+    const r1 = try runOnce(t, &fallthrough);
+    try std.testing.expectEqual(FuzzResult.crash, r1[0]);
+    try std.testing.expectEqual(AUTH_STATE.SITE_ALLOW_WITHOUT_PROOF, r1[1]);
+
+    // Explicit proof + oversized principal (>63 bytes) -> truncation finding.
+    var trunc: [2 + 64 + 8]u8 = undefined;
+    trunc[0] = AUTH_STATE.OP_USER;
+    trunc[1] = 64;
+    @memset(trunc[2..66], 'b');
+    @memcpy(trunc[66..72], "\x03\x04OKAY");
+    trunc[72] = AUTH_STATE.OP_COMMIT;
+    trunc[73] = 0;
+    const r2 = try runOnce(t, &trunc);
+    try std.testing.expectEqual(FuzzResult.crash, r2[0]);
+    try std.testing.expectEqual(AUTH_STATE.SITE_TRUNCATED_PRINCIPAL, r2[1]);
+
+    // Explicit proof + duplicate principal claim -> duplicate finding.
+    const dup = "\x01\x05alice\x01\x08postgres\x03\x04OKAY\x04\x00";
+    const r3 = try runOnce(t, dup);
+    try std.testing.expectEqual(FuzzResult.crash, r3[0]);
+    try std.testing.expectEqual(AUTH_STATE.SITE_DUPLICATE_PRINCIPAL, r3[1]);
 }
