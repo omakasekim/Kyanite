@@ -320,7 +320,10 @@ pub fn parseDictionary(gpa: std.mem.Allocator, text: []const u8) DictError![][]u
                     },
                     'x' => {
                         if (i + 3 >= line.len) return error.BadEscape;
-                        out = std.fmt.parseInt(u8, line[i + 2 .. i + 4], 16) catch return error.BadEscape;
+                        // Not parseInt: that takes signs, so "\x+4" would pass.
+                        const hi = std.fmt.charToDigit(line[i + 2], 16) catch return error.BadEscape;
+                        const lo = std.fmt.charToDigit(line[i + 3], 16) catch return error.BadEscape;
+                        out = hi << 4 | lo;
                         i += 4;
                     },
                     else => return error.BadEscape,
@@ -466,6 +469,8 @@ test "hostile dictionaries are rejected without leaking" {
         .{ "\"ab\\q\"", error.BadEscape },
         .{ "\"\\x4\"", error.BadEscape },
         .{ "\"\\xZZ\"", error.BadEscape },
+        .{ "\"\\x+4\"", error.BadEscape },
+        .{ "\"\\x-0\"", error.BadEscape },
         .{ "\"\\", error.UnterminatedToken },
         .{ "\"\"", error.EmptyToken },
         .{ "\"a\" trailing", error.UnterminatedToken },

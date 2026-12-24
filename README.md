@@ -4,9 +4,11 @@ Kyanite is a deterministic snapshot fuzzing harness and page-dirty rollback engi
 
 ## Overview
 
-Traditional fuzzers rely on `fork()` or process restarts to reset execution state between test cases, introducing significant kernel context-switch latency. Kyanite isolates target functions inside a page-aligned memory sandbox and tracks mutated pages using a 64-bit word bitmask.
+Traditional fuzzers rely on `fork()` or process restarts to reset execution state between test cases, introducing significant kernel context-switch latency. Kyanite runs target functions in its own process, gives them a page-aligned block of memory for their state, and tracks the changed pages in a bitmask.
 
-Upon completion or crash of an iteration, Kyanite rolls back only the pages that were dirtied, restoring pristine memory state in under 0.5 microseconds with zero fork overhead.
+After each execution, Kyanite copies back only the pages that were changed, which takes about 40 ns per page (see Performance).
+
+**What it does not do.** Targets are Zig functions compiled into the program: the four built-in demo targets on the command line, or your own through the library. It cannot fuzz an existing binary. The memory block is not a security boundary: a target reports a crash by returning it, and a real memory fault or panic in a target ends the whole process. State that a target keeps outside the block is not rolled back.
 
 ## Architecture
 
@@ -17,9 +19,14 @@ Upon completion or crash of an iteration, Kyanite rolls back only the pages that
 
 ## Performance
 
-On standard modern x86_64 and AArch64 hardware:
-- **Throughput**: > 2,000,000 executions / second in micro-benchmarks.
-- **Reset Latency**: ~0.46 microseconds per rollback.
+`kyanite bench` on an Apple M4 (ReleaseFast, 16 pages):
+
+| Measurement | Result |
+| --- | --- |
+| Write and rollback, 1 changed page | about 43 ns |
+| Write and rollback, 4 changed pages | about 170 ns |
+| Rollback that compares every page (`--audit`) | about 1.4 us |
+| Full coverage-guided loop on `tlv` | about 4,000,000 executions per second |
 
 ## Building
 
@@ -54,15 +61,16 @@ Version 0.2.0 turns the rollback engine into a complete coverage-guided fuzzer.
   insert/overwrite), stacked 1 to 16 deep, with no allocation per mutation.
 - **Crash triage**: crashes and hangs are deduplicated by kind and crash site, keeping the smallest
   reproducer; `--minimize` reduces each one with ddmin, a block-removal sweep and byte
-  canonicalization until it is 1-minimal (removing any byte loses the bug).
+  canonicalization until it is 1-minimal (removing any byte loses the bug), or until 100,000
+  executions are spent; only finished ones are reported as minimized.
 - **Hang detection**: targets consume a step budget (4096 by default) and report a hang when it
   runs out.
 - **Exact rollback under hostile targets**: `writeTracked` rejects out-of-bounds and overflowing
   writes and marks every page a write straddles; `--audit` compares every page after rollback and
   repairs pages a target changed without marking them.
 - **Persistence**: `--corpus DIR` loads seeds (sorted by name, so runs are reproducible) and saves
-  the final corpus; `--crashes DIR` stores reproducers as `crash-s<site>-<hash>` and
-  `hang-s<site>-<hash>`.
+  the corpus; `--crashes DIR` stores reproducers as `crash-s<site>-<hash>` and
+  `hang-s<site>-<hash>`. Both are written while the run is going, so an interrupted run keeps them.
 - **Determinism**: the same seed, options, seeds and execution budget give the same corpus and
   findings.
 
@@ -119,7 +127,7 @@ Numbers depend on hardware.
 ### Library use
 
 ```zig
-const kyanite = @import("main.zig");
+const kyanite = @import("kyanite");
 var f = try kyanite.fuzzer.Fuzzer.init(gpa, kyanite.target.find("tlv").?, .{ .seed = 1 });
 defer f.deinit();
 try f.addSeed("\x01\x02KY");
@@ -127,12 +135,19 @@ try f.run(100_000);
 try f.minimizeFindings(100_000);
 ```
 
+Add the module in your `build.zig`, with Kyanite as a dependency of that name:
+
+```zig
+const dep = b.dependency("kyanite", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("kyanite", dep.module("kyanite"));
+```
+
 A custom target is a `fn (ctx: *ExecContext, input: []const u8) FuzzResult` that calls
 `ctx.edge(id)` at interesting branches, writes sandbox memory through `ctx.write`, and returns
 `ctx.crash(site)` or `ctx.hang(site)`.
 
 The `SnapshotEngine` API from 0.1.0 (`init`, `capture`, `markPageDirty`, `rollback`,
-`executeOnce`) and the `fuzz` benchmark are unchanged.
+`executeOnce`) is unchanged.
 
 ## License
 

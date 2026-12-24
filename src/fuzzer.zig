@@ -34,6 +34,14 @@ pub const Config = struct {
     max_stack_pow: u3 = 4,
     /// Return from `run` as soon as the first crash or hang is recorded.
     stop_on_finding: bool = false,
+    /// Called during `run` after each round of mutations of one corpus entry,
+    /// for example to save new inputs while a long run is still going.
+    observer: ?Observer = null,
+};
+
+pub const Observer = struct {
+    ctx: *anyopaque,
+    notify: *const fn (ctx: *anyopaque, fuzzer: *const Fuzzer) void,
 };
 
 pub const Entry = struct {
@@ -193,10 +201,17 @@ pub const Fuzzer = struct {
     pub fn run(self: *Fuzzer, iterations: u64) !void {
         if (self.corpus.items.len == 0) try self.addSeed("\x00");
         if (self.corpus.items.len == 0) {
-            // Even the default seed crashed; fall back to an empty input.
-            try self.addEntry("", 0, 0);
+            // Even the default seed crashed; fall back to an empty input. It
+            // must run first: an entry takes the edges of the last execution.
+            const ex = self.execute("");
+            self.stats.execs += 1;
+            if (ex.result != .ok) {
+                try self.recordFinding("", ex);
+                self.cov.reset();
+            } else self.countNovelty(self.virgin.check(&self.cov, true));
+            try self.addEntry("", ex.path_hash, 0);
         }
-        const stop = self.stats.execs + iterations;
+        const stop = self.stats.execs +| iterations;
         var input = mutator.Input{ .buf = self.input_buf, .len = 0 };
         while (self.stats.execs < stop and !self.stopRequested()) {
             const idx = self.nextEntry();
@@ -215,6 +230,7 @@ pub const Fuzzer = struct {
             const e = &self.corpus.items[idx];
             if (e.times_fuzzed == 0 and e.favored and self.pending_favored > 0) self.pending_favored -= 1;
             e.times_fuzzed +|= 1;
+            if (self.cfg.observer) |o| o.notify(o.ctx, self);
         }
     }
 
@@ -245,6 +261,8 @@ pub const Fuzzer = struct {
         errdefer self.gpa.free(owned);
         const edges = try self.collectEdges();
         errdefer self.gpa.free(edges);
+        // From the append on, the entry belongs to the corpus: nothing may fail.
+        try self.rated_edges.ensureUnusedCapacity(self.gpa, edges.len);
         const idx: u32 = @intCast(self.corpus.items.len);
         try self.corpus.append(self.gpa, .{
             .data = owned,
@@ -256,7 +274,7 @@ pub const Fuzzer = struct {
         for (edges) |e| {
             const cur = self.top_rated[e];
             if (cur == NONE) {
-                try self.rated_edges.append(self.gpa, e);
+                self.rated_edges.appendAssumeCapacity(e);
                 self.top_rated[e] = idx;
                 self.favored_dirty = true;
             } else if (owned.len < self.corpus.items[cur].data.len) {
@@ -397,14 +415,15 @@ pub const Fuzzer = struct {
         return minimize_mod.minimize(self.gpa, input, &oracle, max_tests);
     }
 
-    /// Minimizes every finding in place.
+    /// Minimizes every finding in place. A finding whose test budget ran out is
+    /// smaller but not marked `minimized`.
     pub fn minimizeFindings(self: *Fuzzer, max_tests: usize) !void {
         for (self.findings.items) |*f| {
             if (f.minimized) continue;
             const res = try self.minimizeInput(f.input, f.kind, f.site, f.path_hash, max_tests);
             self.gpa.free(f.input);
             f.input = res.data;
-            f.minimized = true;
+            f.minimized = res.complete;
         }
     }
 
@@ -562,4 +581,50 @@ test "seeds that crash become findings, oversize seeds are truncated" {
     try testing.expectEqual(@as(usize, 0), f.corpus.items.len);
     try f.run(100);
     try testing.expect(f.corpus.items.len >= 1);
+}
+
+fn smallCampaign(gpa: std.mem.Allocator) !void {
+    const t = target_mod.find("tlv").?;
+    var f = try Fuzzer.init(gpa, t, .{ .seed = 7, .max_len = 48, .dict = t.tokens });
+    defer f.deinit();
+    try f.addSeed("\x01\x02KY\x02\x04\x00\x00ab");
+    try f.addSeed("\x04\x04\x01\x20\x00\x00"); // crashes
+    try f.run(150);
+    try f.minimizeFindings(500);
+}
+
+test "a campaign returns every failed allocation and leaks nothing" {
+    try testing.checkAllAllocationFailures(testing.allocator, smallCampaign, .{});
+}
+
+test "an unlimited budget does not overflow" {
+    const t = target_mod.find("magic").?;
+    var f = try Fuzzer.init(testing.allocator, t, .{ .seed = 1, .max_len = 32, .dict = t.tokens, .stop_on_finding = true });
+    defer f.deinit();
+    try f.addSeed("A");
+    try f.run(std.math.maxInt(u64));
+    try testing.expect(f.findFinding(.crash, 1) != null);
+}
+
+test "a target that crashes on the default seed starts from the empty input" {
+    const S = struct {
+        fn run(ctx: *target_mod.ExecContext, input: []const u8) FuzzResult {
+            ctx.edge(1);
+            if (input.len > 0) {
+                ctx.edge(2);
+                return ctx.crash(9);
+            }
+            ctx.edge(3);
+            return .ok;
+        }
+    };
+    const t = target_mod.Target{ .name = "x", .description = "", .run = S.run, .min_pages = 1, .tokens = &.{} };
+    var f = try Fuzzer.init(testing.allocator, &t, .{ .seed = 1, .max_len = 8 });
+    defer f.deinit();
+    try f.run(50);
+    try testing.expectEqual(@as(usize, 0), f.corpus.items[0].data.len);
+    // The entry has the edges of the empty input, not those of the crash.
+    _ = f.execute("");
+    try testing.expectEqualSlices(coverage.EdgeIndex, f.cov.touchedEdges().?, f.corpus.items[0].edges);
+    try testing.expectEqual(f.cov.pathHash(), f.corpus.items[0].path_hash);
 }

@@ -37,10 +37,7 @@ pub fn main(init: std.process.Init) !void {
     var out_file = Io.File.stdout().writerStreaming(init.io, &out_buf);
     const out = &out_file.interface;
 
-    const cmd: []const u8 = if (args.len > 1) args[1] else {
-        printUsage();
-        return;
-    };
+    const cmd: []const u8 = if (args.len > 1) args[1] else "help";
     const rest = args[@min(args.len, 2)..];
 
     const result = if (std.mem.eql(u8, cmd, "fuzz"))
@@ -56,12 +53,13 @@ pub fn main(init: std.process.Init) !void {
     else if (std.mem.eql(u8, cmd, "targets"))
         cmdTargets(rest, out)
     else if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "version")) blk: {
-        out.print("kyanite {s}\n", .{version}) catch {};
-        break :blk {};
+        break :blk out.print("kyanite {s}\n", .{version});
     } else blk: {
-        printUsage();
-        if (!std.mem.eql(u8, cmd, "--help") and !std.mem.eql(u8, cmd, "help")) std.process.exit(2);
-        break :blk {};
+        if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h") or std.mem.eql(u8, cmd, "help")) {
+            break :blk out.print(usage_text, .{version});
+        }
+        std.debug.print("kyanite: unknown command '{s}'\n" ++ usage_text, .{ cmd, version });
+        std.process.exit(2);
     };
     result catch |err| switch (err) {
         error.Usage => {
@@ -70,41 +68,43 @@ pub fn main(init: std.process.Init) !void {
         },
         else => {
             out.flush() catch {};
-            std.debug.print("kyanite: {s}\n", .{@errorName(err)});
+            const cause = if (err == error.WriteFailed) out_file.err orelse err else err;
+            std.debug.print("kyanite: {s}{s}\n", .{ if (err == error.WriteFailed) "cannot write the output: " else "", @errorName(cause) });
             std.process.exit(1);
         },
     };
-    try out.flush();
+    out.flush() catch {
+        std.debug.print("kyanite: cannot write the output: {s}\n", .{@errorName(out_file.err orelse error.WriteFailed)});
+        std.process.exit(1);
+    };
 }
 
-fn printUsage() void {
-    std.debug.print(
-        \\Kyanite {s}: deterministic snapshot fuzzing harness with dirty-page rollback
-        \\Usage:
-        \\  kyanite fuzz [iterations]          rollback micro-benchmark (legacy)
-        \\  kyanite run [options]              coverage-guided fuzzing campaign
-        \\      --target NAME    built-in target (default tlv; see `kyanite targets`)
-        \\      --iters N        executions to spend (default 100000)
-        \\      --seed N         PRNG seed, decimal or 0x hex (default 0x4b59414e)
-        \\      --max-len N      maximum input length (default 1024)
-        \\      --pages N        sandbox pages (default 16, max 256)
-        \\      --dict FILE      AFL-style dictionary file
-        \\      --auto-dict      use the target's built-in tokens as dictionary
-        \\      --corpus DIR     load seeds from DIR, save the final corpus to it
-        \\      --crashes DIR    save crash and hang reproducers to DIR
-        \\      --minimize       minimize every finding before reporting
-        \\      --no-coverage    blind mutation of the seeds only (baseline)
-        \\      --audit          verify every page after each rollback
-        \\      --stop-on-crash  stop at the first crash or hang
-        \\      --json           machine-readable output
-        \\  kyanite bench [--iters N] [--pages N] [--dirty N] [--json]
-        \\  kyanite replay --target NAME [--json] FILE...   (exit 1 if any input crashes or hangs)
-        \\  kyanite minimize --target NAME [--out FILE] [--max-tests N] [--json] FILE
-        \\  kyanite targets [--json]
-        \\  kyanite --version
-        \\
-    , .{version});
-}
+const usage_text =
+    \\Kyanite {s}: deterministic snapshot fuzzing harness with dirty-page rollback
+    \\Usage:
+    \\  kyanite fuzz [iterations]          rollback micro-benchmark (legacy)
+    \\  kyanite run [options]              coverage-guided fuzzing campaign
+    \\      --target NAME    built-in target (default tlv; see `kyanite targets`)
+    \\      --iters N        executions to spend (default 100000)
+    \\      --seed N         PRNG seed, decimal or 0x hex (default 0x4b59414e)
+    \\      --max-len N      maximum input length (default 1024)
+    \\      --pages N        sandbox pages (default 16, max 256)
+    \\      --dict FILE      AFL-style dictionary file
+    \\      --auto-dict      use the target's built-in tokens as dictionary
+    \\      --corpus DIR     load seeds from DIR, save new entries to it
+    \\      --crashes DIR    save crash and hang reproducers to DIR
+    \\      --minimize       minimize every finding before reporting
+    \\      --no-coverage    blind mutation of the seeds only (baseline)
+    \\      --audit          verify every page after each rollback
+    \\      --stop-on-crash  stop at the first crash or hang
+    \\      --json           machine-readable output
+    \\  kyanite bench [--iters N] [--pages N] [--dirty N] [--json]
+    \\  kyanite replay --target NAME [--json] FILE...   (exit 1 if any input crashes or hangs)
+    \\  kyanite minimize --target NAME [--out FILE] [--max-tests N] [--json] FILE
+    \\  kyanite targets [--json]
+    \\  kyanite --version
+    \\
+;
 
 fn usage(comptime fmt: []const u8, a: anytype) UsageError {
     std.debug.print("kyanite: " ++ fmt ++ "\n", a);
@@ -152,7 +152,8 @@ fn perSecond(count: u64, ns: u64) f64 {
 
 fn legacyFuzz(init: std.process.Init, rest: []const [:0]const u8) !void {
     const count_str: []const u8 = if (rest.len > 0) rest[0] else "100000";
-    const count = std.fmt.parseInt(usize, count_str, 10) catch 100_000;
+    if (rest.len > 1) return usage("fuzz takes one number", .{});
+    const count = std.fmt.parseInt(usize, count_str, 10) catch return usage("fuzz: invalid number '{s}'", .{count_str});
 
     std.debug.print("Kyanite: Starting snapshot fuzzing benchmark ({d} iterations)...\n", .{count});
 
@@ -250,6 +251,73 @@ fn parseRun(rest: []const [:0]const u8) UsageError!RunOptions {
     return o;
 }
 
+/// Writes findings and corpus entries to disk while a run is going, so that an
+/// interrupted run keeps them. A finding has one file: when a smaller reproducer
+/// turns up, the file this run wrote before is deleted.
+const Saver = struct {
+    io: Io,
+    gpa: std.mem.Allocator,
+    corpus: ?[]const u8,
+    crashes: ?[]const u8,
+    entries_done: usize = 0,
+    corpus_written: usize = 0,
+    findings: std.ArrayList(Saved) = .empty,
+    /// The first error; nothing more is written after it.
+    err: ?anyerror = null,
+
+    const Saved = struct { len: usize, hash: u64, created: bool };
+
+    fn notify(ctx: *anyopaque, f: *const fuzzer.Fuzzer) void {
+        const self: *Saver = @ptrCast(@alignCast(ctx));
+        self.save(f, false);
+    }
+
+    /// `final` also looks for reproducers that changed without getting shorter,
+    /// which only minimization does.
+    fn save(self: *Saver, f: *const fuzzer.Fuzzer, final: bool) void {
+        if (self.err != null) return;
+        self.saveAll(f, final) catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn saveAll(self: *Saver, f: *const fuzzer.Fuzzer, final: bool) !void {
+        if (self.crashes) |dir| {
+            for (f.findings.items, 0..) |fd, i| {
+                const known = i < self.findings.items.len;
+                if (known and !final and self.findings.items[i].len == fd.input.len) continue;
+                const hash = corpus_dir.contentHash(fd.input);
+                if (known and self.findings.items[i].hash == hash) continue;
+                if (!known) try self.findings.ensureUnusedCapacity(self.gpa, 1);
+                var buf: [32]u8 = undefined;
+                const prefix = try std.fmt.bufPrint(&buf, "{s}-s{d}-", .{ @tagName(fd.kind), fd.site });
+                const now = Saved{ .len = fd.input.len, .hash = hash, .created = try corpus_dir.save(self.io, dir, prefix, fd.input) };
+                if (!known) {
+                    self.findings.appendAssumeCapacity(now);
+                    continue;
+                }
+                const old = self.findings.items[i];
+                self.findings.items[i] = now;
+                if (old.created) corpus_dir.remove(self.io, dir, prefix, old.hash) catch |e| switch (e) {
+                    error.FileNotFound => {},
+                    else => return e,
+                };
+            }
+        }
+        if (self.corpus) |dir| {
+            while (self.entries_done < f.corpus.items.len) : (self.entries_done += 1) {
+                self.corpus_written += @intFromBool(try corpus_dir.save(self.io, dir, "id-", f.corpus.items[self.entries_done].data));
+            }
+        }
+    }
+
+    fn findingsWritten(self: *const Saver) usize {
+        var n: usize = 0;
+        for (self.findings.items) |x| n += @intFromBool(x.created);
+        return n;
+    }
+};
+
 fn cmdRun(init: std.process.Init, rest: []const [:0]const u8, out: *Writer) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -272,6 +340,12 @@ fn cmdRun(init: std.process.Init, rest: []const [:0]const u8, out: *Writer) !voi
     if (o.auto_dict) try tokens.appendSlice(gpa, t.tokens);
     o.cfg.dict = tokens.items;
 
+    var saver = Saver{ .io = io, .gpa = gpa, .corpus = o.corpus, .crashes = o.crashes };
+    defer saver.findings.deinit(gpa);
+    o.cfg.observer = .{ .ctx = &saver, .notify = Saver.notify };
+    // Before the run: a bad directory must not cost its results.
+    if (o.crashes) |dir| try corpus_dir.ensureDir(io, dir);
+
     var f = try fuzzer.Fuzzer.init(gpa, t, o.cfg);
     defer f.deinit();
 
@@ -292,20 +366,19 @@ fn cmdRun(init: std.process.Init, rest: []const [:0]const u8, out: *Writer) !voi
     const ns = elapsedNs(t0, t1);
     if (o.minimize) try f.minimizeFindings(100_000);
 
-    var corpus_written: usize = 0;
-    if (o.corpus) |dir| {
-        for (f.corpus.items) |e| corpus_written += @intFromBool(try corpus_dir.save(io, dir, "id-", e.data));
-    }
-    var crashes_written: usize = 0;
-    if (o.crashes) |dir| {
-        try corpus_dir.ensureDir(io, dir);
-        for (f.findings.items) |fd| {
-            var prefix_buf: [32]u8 = undefined;
-            const prefix = try std.fmt.bufPrint(&prefix_buf, "{s}-s{d}-", .{ @tagName(fd.kind), fd.site });
-            crashes_written += @intFromBool(try corpus_dir.save(io, dir, prefix, fd.input));
-        }
-    }
+    saver.save(&f, true);
+    const corpus_written = saver.corpus_written;
+    const crashes_written = saver.findingsWritten();
 
+    try reportRun(&f, &o, t, ns, seeds_loaded, seeds_skipped, corpus_written, crashes_written, out);
+    if (saver.err) |e| {
+        try out.flush();
+        std.debug.print("kyanite: the corpus or findings could not be saved completely\n", .{});
+        return e;
+    }
+}
+
+fn reportRun(f: *const fuzzer.Fuzzer, o: *const RunOptions, t: *const target.Target, ns: u64, seeds_loaded: usize, seeds_skipped: usize, corpus_written: usize, crashes_written: usize, out: *Writer) !void {
     const s = f.stats;
     if (o.json) {
         try out.print("{{\"version\":\"{s}\",\"target\":", .{version});
@@ -447,7 +520,7 @@ fn nsPer(ns: u64, n: u64) f64 {
 }
 
 fn readInput(init: std.process.Init, path: []const u8) ![]u8 {
-    return Io.Dir.cwd().readFileAlloc(init.io, path, init.gpa, .limited(corpus_dir.MAX_FILE_SIZE)) catch |err| switch (err) {
+    return Io.Dir.cwd().readFileAlloc(init.io, path, init.gpa, .limited(corpus_dir.MAX_FILE_SIZE + 1)) catch |err| switch (err) {
         error.StreamTooLong => usage("{s}: larger than {d} bytes", .{ path, corpus_dir.MAX_FILE_SIZE }),
         else => err,
     };
@@ -540,11 +613,12 @@ fn cmdMinimize(init: std.process.Init, rest: []const [:0]const u8, out: *Writer)
     try Io.Dir.cwd().writeFile(init.io, .{ .sub_path = dest, .data = res.data });
 
     if (json) {
-        try out.print("{{\"result\":\"{s}\",\"site\":{d},\"original_len\":{d},\"minimized_len\":{d},\"tests\":{d},\"out\":", .{ @tagName(ex.result), ex.site, data.len, res.data.len, res.tests });
+        try out.print("{{\"result\":\"{s}\",\"site\":{d},\"original_len\":{d},\"minimized_len\":{d},\"tests\":{d},\"complete\":{},\"out\":", .{ @tagName(ex.result), ex.site, data.len, res.data.len, res.tests, res.complete });
         try writeJsonString(out, dest);
         try out.print(",\"input_hex\":\"{x}\"}}\n", .{res.data});
     } else {
         try out.print("{s} site {d}: {d} -> {d} bytes in {d} executions, written to {s}\n  {x}\n", .{ @tagName(ex.result), ex.site, data.len, res.data.len, res.tests, dest, res.data });
+        if (!res.complete) try out.writeAll("  stopped at --max-tests: a smaller input may exist\n");
     }
 }
 
@@ -626,6 +700,49 @@ test "library usage shown in the README" {
     try f.minimizeFindings(100_000);
     try std.testing.expect(f.findings.items.len > 0);
     for (f.findings.items) |fd| try std.testing.expect(fd.minimized);
+}
+
+test "findings and corpus are saved during the run, one file per finding" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const corpus = try std.fmt.allocPrint(gpa, "{s}/corpus", .{dir});
+    defer gpa.free(corpus);
+    const crashes = try std.fmt.allocPrint(gpa, "{s}/crashes", .{dir});
+    defer gpa.free(crashes);
+    try corpus_dir.ensureDir(io, corpus);
+    try corpus_dir.ensureDir(io, crashes);
+
+    var saver = Saver{ .io = io, .gpa = gpa, .corpus = corpus, .crashes = crashes };
+    defer saver.findings.deinit(gpa);
+    const t = target.find("tlv").?;
+    var f = try fuzzer.Fuzzer.init(gpa, t, .{ .seed = 7, .max_len = 64, .dict = t.tokens, .observer = .{ .ctx = &saver, .notify = Saver.notify } });
+    defer f.deinit();
+    try f.run(20_000);
+    try std.testing.expectEqual(@as(?anyerror, null), saver.err);
+    for (0..2) |round| {
+        // Round 0: what the observer left on disk. Round 1: after minimizing.
+        if (round == 1) {
+            try f.minimizeFindings(100_000);
+            saver.save(&f, true);
+        }
+        var saved = try corpus_dir.load(io, gpa, crashes);
+        defer saved.deinit(gpa);
+        try std.testing.expect(f.findings.items.len > 0);
+        try std.testing.expectEqual(f.findings.items.len, saved.inputs.len);
+        for (f.findings.items) |fd| {
+            var hit = false;
+            for (saved.inputs) |d| hit = hit or std.mem.eql(u8, d, fd.input);
+            try std.testing.expect(hit);
+        }
+    }
+    var entries = try corpus_dir.load(io, gpa, corpus);
+    defer entries.deinit(gpa);
+    try std.testing.expectEqual(saver.corpus_written, entries.inputs.len);
+    try std.testing.expect(entries.inputs.len > 10);
 }
 
 test "legacy dummy target behaves as before" {

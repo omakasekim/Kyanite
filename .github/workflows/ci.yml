@@ -23,7 +23,10 @@ jobs:
       - run: zig build -Doptimize=ReleaseFast
       - name: CLI smoke test
         run: |
-          ./zig-out/bin/kyanite run --target tlv --iters 50000 --auto-dict --minimize --json
+          ./zig-out/bin/kyanite run --target tlv --iters 50000 --auto-dict --minimize --json --corpus corpus --crashes crashes
+          if ./zig-out/bin/kyanite replay --target tlv crashes/*; then exit 1; fi
+          ./zig-out/bin/kyanite replay --target tlv corpus/* > /dev/null
+          rm -r corpus crashes
           ./zig-out/bin/kyanite bench --iters 100000 --json
       - run: python3 .github/scripts/repo_guard.py .
 

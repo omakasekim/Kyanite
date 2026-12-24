@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `run` saves corpus entries and findings while it is going, so an interrupted run keeps them. A finding still has one file: a smaller reproducer replaces the earlier one. The library offers the same hook as `Config.observer`.
+- The package exports a Zig module named `kyanite`; before, other projects could not import the library.
+- `minimize` tells when it stopped at `--max-tests`; the JSON has a `complete` field.
+
+### Fixed
+- When memory ran out while adding a corpus entry, the entry was freed twice. Loading a corpus directory leaked the file names in the same situation.
+- A very large `--iters` overflowed: the run stopped at once in release builds and crashed in Debug.
+- A failed write to the corpus or crash directory left a cut-off file under the name of the complete input, and later saves kept it. Files now appear only when complete.
+- A `--crashes` directory that cannot be created is reported before the run instead of after it, when the findings were lost.
+- Findings were called minimized although the test budget had run out.
+- When the default seed crashed the target, the fallback entry was recorded with the edges of the crash.
+- Dictionary escapes such as `\x+4` were accepted.
+- `replay` and `minimize` refused inputs of exactly 1 MiB, which `run` accepts.
+- `fuzz` with an invalid number ran 100,000 iterations instead of reporting it. Unknown commands are named, `--help` prints to standard output, and write errors name their cause.
+
+### Changed
+- README: measured rollback times, and a clear statement of what the sandbox does not protect against.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

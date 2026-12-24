@@ -47,7 +47,7 @@ pub const ExecContext = struct {
     /// Consumes one unit of the step budget. Returns false once the budget
     /// is exhausted, after which the target should return `hang`.
     pub inline fn step(self: *ExecContext) bool {
-        self.steps += 1;
+        self.steps +|= 1;
         return self.steps <= self.step_limit;
     }
 

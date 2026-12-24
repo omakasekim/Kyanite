@@ -25,19 +25,32 @@ pub fn ensureDir(io: Io, dir_path: []const u8) !void {
 }
 
 /// Writes `data` to `<dir_path>/<prefix><hash>` unless a file with that
-/// name already exists. Returns true when a new file was written.
+/// name already exists. Returns true when a new file was written. The file
+/// appears under its name only when it is complete, so an interrupted or failed
+/// write cannot leave a cut-off input behind that later saves would keep.
 pub fn save(io: Io, dir_path: []const u8, prefix: []const u8, data: []const u8) !bool {
     var name_buf: [NAME_LEN_MAX]u8 = undefined;
     const name = try fileName(&name_buf, prefix, data);
     var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
     defer dir.close(io);
-    var file = dir.createFile(io, name, .{ .exclusive = true }) catch |err| switch (err) {
-        error.PathAlreadyExists => return false,
+    if (dir.statFile(io, name, .{ .follow_symlinks = false })) |_| return false else |err| switch (err) {
+        error.FileNotFound => {},
         else => return err,
-    };
-    defer file.close(io);
-    try file.writeStreamingAll(io, data);
+    }
+    var file = try dir.createFileAtomic(io, name, .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, data);
+    try file.replace(io);
     return true;
+}
+
+/// Deletes the file `save` wrote for `data`.
+pub fn remove(io: Io, dir_path: []const u8, prefix: []const u8, hash: u64) !void {
+    var name_buf: [NAME_LEN_MAX]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "{s}{x:0>16}", .{ prefix, hash });
+    var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+    try dir.deleteFile(io, name);
 }
 
 pub const Loaded = struct {
@@ -112,7 +125,10 @@ pub fn load(io: Io, gpa: std.mem.Allocator, dir_path: []const u8) !Loaded {
     names.clearRetainingCapacity();
 
     const out_names = try kept_names.toOwnedSlice(gpa);
-    errdefer gpa.free(out_names);
+    errdefer {
+        for (out_names) |n| gpa.free(n);
+        gpa.free(out_names);
+    }
     const out_inputs = try inputs.toOwnedSlice(gpa);
     return .{ .names = out_names, .inputs = out_inputs, .skipped = skipped };
 }
@@ -156,4 +172,43 @@ test "save is idempotent and load returns name-sorted contents" {
         var buf: [NAME_LEN_MAX]u8 = undefined;
         try std.testing.expectEqualStrings(try fileName(&buf, "id-", d), n);
     }
+}
+
+fn loadAndFree(gpa: std.mem.Allocator, io: Io, path: []const u8) !void {
+    var loaded = try load(io, gpa, path);
+    defer loaded.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), loaded.inputs.len);
+}
+
+test "loading returns every failed allocation and leaks nothing" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try std.testing.expect(try save(io, base, "id-", "first"));
+    try std.testing.expect(try save(io, base, "id-", "second"));
+    // A skipped file makes the lists shrink at the end, which allocates.
+    const big = try gpa.alloc(u8, MAX_FILE_SIZE + 1);
+    defer gpa.free(big);
+    @memset(big, 'B');
+    try tmp.dir.writeFile(io, .{ .sub_path = "zz-big", .data = big });
+    try std.testing.checkAllAllocationFailures(gpa, loadAndFree, .{ io, base });
+}
+
+test "remove deletes only the named input" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    _ = try save(io, base, "crash-s1-", "a");
+    _ = try save(io, base, "crash-s1-", "b");
+    try remove(io, base, "crash-s1-", contentHash("a"));
+    try std.testing.expectError(error.FileNotFound, remove(io, base, "crash-s1-", contentHash("a")));
+    var loaded = try load(io, std.testing.allocator, base);
+    defer loaded.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), loaded.inputs.len);
+    try std.testing.expectEqualStrings("b", loaded.inputs[0]);
 }

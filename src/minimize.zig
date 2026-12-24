@@ -9,6 +9,9 @@ pub const Result = struct {
     data: []u8,
     /// Oracle invocations spent.
     tests: usize,
+    /// The result is 1-minimal. False when the test budget ran out first or the
+    /// original input did not reproduce.
+    complete: bool,
 };
 
 /// Bytes replaced during canonicalization, so minimized inputs are easier
@@ -26,23 +29,28 @@ pub fn minimize(gpa: std.mem.Allocator, input: []const u8, oracle: anytype, max_
     defer gpa.free(scratch);
 
     tests += 1;
-    if (!oracle.reproduces(cur)) return .{ .data = cur, .tests = tests };
+    if (!oracle.reproduces(cur)) return .{ .data = cur, .tests = tests, .complete = false };
 
     var len = cur.len;
     // Each round runs ddmin, then a sliding sweep that removes small blocks at
     // every offset (ddmin's chunks are aligned, so it cannot drop e.g. a
-    // three-byte record that straddles two chunks). Canonicalization can make a previously necessary byte removable, so
-    // alternate the two passes until canonicalization changes nothing.
+    // three-byte record that straddles two chunks). Canonicalization can make a
+    // previously necessary byte removable, so the passes repeat until none of
+    // them changes anything.
+    var complete = false;
     while (tests < max_tests) {
         len = ddminPass(cur, len, scratch, oracle, &tests, max_tests);
         const before = len;
         len = blockSweepPass(cur, len, scratch, oracle, &tests, max_tests);
         const canon = canonicalizePass(cur[0..len], oracle, &tests, max_tests);
-        if (len == before and !canon) break;
+        if (len == before and !canon) {
+            complete = tests < max_tests;
+            break;
+        }
     }
 
     const out = try gpa.realloc(cur, len);
-    return .{ .data = out, .tests = tests };
+    return .{ .data = out, .tests = tests, .complete = complete };
 }
 
 fn ddminPass(cur: []u8, start_len: usize, scratch: []u8, oracle: anytype, tests: *usize, max_tests: usize) usize {
@@ -163,6 +171,7 @@ test "ddmin reduces to the required subsequence" {
     const res = try minimize(gpa, "xxxxBxxxxxxxxxUxxxxxxxxxxxxxxxxGxxx", &oracle, 100_000);
     defer gpa.free(res.data);
     try std.testing.expectEqualStrings("BUG", res.data);
+    try std.testing.expect(res.complete);
     try std.testing.expectEqual(oracle.calls, res.tests);
 }
 
@@ -186,6 +195,7 @@ test "empty reproducer is found and the test budget is honoured" {
     const capped = try minimize(gpa, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaq", &oracle, 3);
     defer gpa.free(capped.data);
     try std.testing.expect(capped.tests <= 3);
+    try std.testing.expect(!capped.complete);
     try std.testing.expect(oracle.reproduces(capped.data));
 }
 
