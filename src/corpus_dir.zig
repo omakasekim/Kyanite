@@ -21,7 +21,14 @@ pub fn fileName(buf: *[NAME_LEN_MAX]u8, prefix: []const u8, data: []const u8) ![
 
 /// Creates `dir_path` (and parents) if needed.
 pub fn ensureDir(io: Io, dir_path: []const u8) !void {
-    try Io.Dir.cwd().createDirPath(io, dir_path);
+    Io.Dir.cwd().createDirPath(io, dir_path) catch |err| switch (err) {
+        // Also the answer for a symbolic link, which may lead to a directory.
+        error.NotDir => {
+            var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
+            dir.close(io);
+        },
+        else => return err,
+    };
 }
 
 /// Writes `data` to `<dir_path>/<prefix><hash>` unless a file with that
@@ -195,6 +202,29 @@ test "loading returns every failed allocation and leaks nothing" {
     @memset(big, 'B');
     try tmp.dir.writeFile(io, .{ .sub_path = "zz-big", .data = big });
     try std.testing.checkAllAllocationFailures(gpa, loadAndFree, .{ io, base });
+}
+
+test "a symbolic link to a directory is accepted as a directory" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.createDir(io, "real", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "" });
+    for ([_][]const u8{ "real", "file", "missing" }, [_]?anyerror{ null, error.NotDir, error.FileNotFound }) |to, want| {
+        const name = try std.fmt.allocPrint(gpa, "{s}/to-{s}", .{ base, to });
+        defer gpa.free(name);
+        try Io.Dir.cwd().symLink(io, to, name, .{});
+        if (want) |e| {
+            try std.testing.expectError(e, ensureDir(io, name));
+        } else {
+            try ensureDir(io, name);
+            try std.testing.expect(try save(io, name, "id-", "x"));
+        }
+    }
 }
 
 test "remove deletes only the named input" {
